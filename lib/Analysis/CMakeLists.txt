@@ -13,6 +13,7 @@ add_triton_library(TritonAnalysis
   Membar/TmemModel.cpp
   Alias.cpp
   Utility.cpp
+  WarpLayoutPlan.cpp
 
   DEPENDS
   TritonTableGen

@@ -1,8 +1,10 @@
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Support/LogicalResult.h"
 #include "triton/Analysis/Utility.h"
+#include "triton/Analysis/WarpLayoutPlan.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include <bit>
 
 #include <optional>
 
@@ -126,6 +128,17 @@ struct ConvertLayoutOpConversion
     auto kLane = str_attr("lane");
     auto elemTy = getTypeConverter()->convertType(srcTy.getElementType());
     int bitwidth = getIntOrFloatOrPtrBitWidth(elemTy);
+
+    if (!triton::gpu::canUseLegacyPermWarpShuffle(srcLayout, dstLayout,
+                                                  op.getForceWarpShuffle())) {
+      auto plan = triton::gpu::getGeneralizedWarpConversionPlan(
+          srcLayout, dstLayout, bitwidth, op.getForceWarpShuffle());
+      if (!plan.has_value())
+        return op.emitError(
+            "force_warp_shuffle requires a supported warp-local shuffle "
+            "decomposition");
+      return transferWithinWarpGeneralized(op, *plan, adaptor, rewriter);
+    }
 
     auto [pReg, shuffleMap, mixedTranspositions, nPack] =
         getWarpLayoutConvertDecomposition(srcLayout, dstLayout, bitwidth);
@@ -431,6 +444,297 @@ struct ConvertLayoutOpConversion
       }
     }
     return outVals;
+  }
+
+  LogicalResult transferWithinWarpGeneralized(
+      ConvertLayoutOp op, const triton::gpu::GeneralizedWarpPlan &plan,
+      OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const {
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto srcTy = op.getSrc().getType();
+    auto dstTy = op.getType();
+    auto elemTy = getTypeConverter()->convertType(srcTy.getElementType());
+    int bitwidth = getIntOrFloatOrPtrBitWidth(elemTy);
+
+    auto inVals = unpackUniqueTensorElements(loc, adaptor.getSrc(), rewriter);
+    int numSrcRegs = 1 << plan.rS;
+    int numMidRegs = 1 << plan.rM;
+    int numDstRegs = 1 << plan.rT;
+    assert(static_cast<int>(inVals.size()) == numSrcRegs);
+
+    // Emit i1 predicate that is true iff popcount(coord & vMask) is even.
+    auto emitParityPredOff = [&](Value coord, uint64_t vMask) -> Value {
+      assert(vMask != 0ULL);
+      if (std::popcount(vMask) == 1) {
+        int bit = std::countr_zero(vMask);
+        return b.icmp_eq(b.and_(coord, b.i32_val(1 << bit)), b.i32_val(0));
+      }
+      Value parityOne = nullptr;
+      uint64_t m = vMask;
+      while (m) {
+        int bit = std::countr_zero(m);
+        Value bitOn =
+            b.icmp_ne(b.and_(coord, b.i32_val(1 << bit)), b.i32_val(0));
+        parityOne = parityOne ? b.xor_(parityOne, bitOn) : bitOn;
+        m &= m - 1;
+      }
+      return b.xor_(parityOne, b.true_val());
+    };
+
+    // Emit i1 predicate for outer (warp, block) mask.
+    auto emitOuterParityPredOff = [&](Value warpId, Value ctaId,
+                                      uint64_t vMask) -> Value {
+      assert(vMask != 0ULL);
+      Value parityOne = nullptr;
+      uint64_t m = vMask;
+      while (m) {
+        int bit = std::countr_zero(m);
+        Value coord = (bit < plan.wWarp) ? warpId : ctaId;
+        int shift = (bit < plan.wWarp) ? bit : (bit - plan.wWarp);
+        Value bitOn =
+            b.icmp_ne(b.and_(coord, b.i32_val(1 << shift)), b.i32_val(0));
+        parityOne = parityOne ? b.xor_(parityOne, bitOn) : bitOn;
+        m &= m - 1;
+      }
+      return b.xor_(parityOne, b.true_val());
+    };
+
+    // Emit i32 linear map M * coord over GF(2).
+    auto emitLinearMap = [&](const triton::gpu::GF2Mat &M,
+                             Value coord) -> Value {
+      Value acc = nullptr;
+      for (int j = 0; j < M.cols; ++j) {
+        uint32_t colMask = 0;
+        for (int i = 0; i < M.rows; ++i)
+          if (M.get(i, j))
+            colMask |= (1u << i);
+        if (colMask == 0u)
+          continue;
+        Value bitOn = b.icmp_ne(b.and_(coord, b.i32_val(1 << j)), b.i32_val(0));
+        Value contrib = b.select(bitOn, b.i32_val(colMask), b.i32_val(0));
+        acc = acc ? b.xor_(acc, contrib) : contrib;
+      }
+      return acc ? acc : b.i32_val(0);
+    };
+
+    auto emitOuterLinearMap = [&](const triton::gpu::GF2Mat &W, Value warpId,
+                                  Value ctaId) -> Value {
+      Value acc = nullptr;
+      for (int j = 0; j < W.cols; ++j) {
+        uint32_t colMask = 0;
+        for (int i = 0; i < W.rows; ++i)
+          if (W.get(i, j))
+            colMask |= (1u << i);
+        if (colMask == 0u)
+          continue;
+        Value coord = (j < plan.wWarp) ? warpId : ctaId;
+        int shift = (j < plan.wWarp) ? j : (j - plan.wWarp);
+        Value bitOn =
+            b.icmp_ne(b.and_(coord, b.i32_val(1 << shift)), b.i32_val(0));
+        Value contrib = b.select(bitOn, b.i32_val(colMask), b.i32_val(0));
+        acc = acc ? b.xor_(acc, contrib) : contrib;
+      }
+      return acc ? acc : b.i32_val(0);
+    };
+
+    auto applyButterfly = [&](SmallVector<Value> &vals, uint64_t uMask,
+                              Value predOff) {
+      int n = static_cast<int>(vals.size());
+      SmallVector<Value> nxt(n);
+      for (int r = 0; r < n; ++r) {
+        int rPair = r ^ static_cast<int>(uMask);
+        if (r < rPair) {
+          nxt[r] = b.select(predOff, vals[r], vals[rPair]);
+          nxt[rPair] = b.select(predOff, vals[rPair], vals[r]);
+        }
+      }
+      vals = std::move(nxt);
+    };
+
+    int elemsPerVec = 1 << plan.nPack;
+    int bitsPerVecElem = 32 / elemsPerVec;
+    auto packMidRegs = [&](SmallVector<Value> &unpacked) -> SmallVector<Value> {
+      if (elemsPerVec == 1)
+        return unpacked;
+      SmallVector<Value> packed;
+      packed.reserve(unpacked.size() / elemsPerVec);
+      if (bitwidth == 8 && bitsPerVecElem == 16) {
+        for (size_t i = 0; i < unpacked.size(); i += elemsPerVec) {
+          Value x0 = b.zext(i32_ty, b.bitcast(unpacked[i], int_ty(bitwidth)));
+          Value x1 =
+              b.zext(i32_ty, b.bitcast(unpacked[i + 1], int_ty(bitwidth)));
+          x1 = b.shl(x1, b.i32_val(16));
+          packed.emplace_back(b.or_(x0, x1));
+        }
+      } else {
+        if (bitwidth < bitsPerVecElem) {
+          for (Value &v : unpacked) {
+            if (elemTy != int_ty(bitwidth))
+              v = b.bitcast(v, int_ty(bitwidth));
+            v = b.zext(int_ty(bitsPerVecElem), v);
+          }
+        }
+        for (size_t i = 0; i < unpacked.size(); i += elemsPerVec) {
+          auto slice = ArrayRef<Value>(unpacked).slice(i, elemsPerVec);
+          Value v = packLLVector(loc, slice, rewriter);
+          v = b.bitcast(v, i32_ty);
+          packed.emplace_back(v);
+        }
+      }
+      return packed;
+    };
+
+    auto unpackMidRegs =
+        [&](const SmallVector<Value> &packed) -> SmallVector<Value> {
+      if (elemsPerVec == 1)
+        return packed;
+      SmallVector<Value> unpacked;
+      unpacked.reserve(packed.size() * elemsPerVec);
+      auto packedTy =
+          bitwidth < bitsPerVecElem ? int_ty(bitsPerVecElem) : elemTy;
+      auto vecTy = vec_ty(packedTy, elemsPerVec);
+      for (Value v : packed) {
+        v = b.bitcast(v, vecTy);
+        auto elems = unpackLLVector(loc, v, rewriter);
+        unpacked.append(elems.begin(), elems.end());
+      }
+      if (bitwidth < bitsPerVecElem) {
+        for (Value &v : unpacked) {
+          v = b.trunc(int_ty(bitwidth), v, LLVM::IntegerOverflowFlags::nuw);
+          if (elemTy != int_ty(bitwidth))
+            v = b.bitcast(v, elemTy);
+        }
+      }
+      return unpacked;
+    };
+
+    bool needOuter = !plan.B_outer.isZero() || !plan.W_lane.isZero();
+    Value laneId, warpId, ctaId;
+    if (needOuter && plan.wWarp > 0) {
+      std::tie(laneId, warpId) = getLaneAndWarpId(rewriter, loc);
+    } else {
+      laneId = getLaneId(rewriter, loc);
+    }
+    if (needOuter && plan.wBlock > 0) {
+      bool usesBlock = false;
+      for (int j = plan.wWarp; j < plan.wWarp + plan.wBlock; ++j) {
+        for (int i = 0; i < plan.B_outer.rows; ++i)
+          if (plan.B_outer.get(i, j))
+            usesBlock = true;
+        for (int i = 0; i < plan.W_lane.rows; ++i)
+          if (plan.W_lane.get(i, j))
+            usesBlock = true;
+      }
+      if (usesBlock)
+        ctaId = targetInfo.getClusterCTAId(rewriter, loc);
+    }
+
+    SmallVector<Value> midOut(numMidRegs);
+    if (plan.useGeneralizedShip) {
+      // Generalized Ship fast-path: 0.5*R shfl_xor + 1.5*R select on packed
+      // regs
+      SmallVector<Value> renamed(numMidRegs);
+      for (int rm = 0; rm < numMidRegs; ++rm)
+        renamed[rm] = inVals[plan.A_pre.matVec(rm)];
+      SmallVector<Value> packedVals = packMidRegs(renamed);
+      int numPacked = static_cast<int>(packedVals.size());
+      int rBit = plan.shipRegBit - plan.nPack;
+      assert(rBit >= 0);
+      Value predOff = emitParityPredOff(laneId, plan.shipPredMask);
+      SmallVector<Value> outPacked(numPacked);
+      for (int r = 0; r < numPacked; ++r) {
+        if ((r >> rBit) & 1)
+          continue;
+        int r0 = r;
+        int r1 = r | (1 << rBit);
+        Value v0 = packedVals[r0];
+        Value v1 = packedVals[r1];
+        Value valToShip = b.select(predOff, v1, v0);
+        Value shipped = targetInfo.shuffleXor(
+            rewriter, loc, valToShip, static_cast<int>(plan.shipLaneMask));
+        outPacked[r0] = b.select(predOff, v0, shipped);
+        outPacked[r1] = b.select(predOff, shipped, v1);
+      }
+      midOut = unpackMidRegs(outPacked);
+    } else {
+      // Stage 1: pre-select butterfly stages (lane + optional outer) + SSA
+      // gather
+      SmallVector<Value> srcVals(inVals.begin(), inVals.end());
+      for (auto [u, v] : triton::gpu::gf2Rank1Decomp(plan.B_pre)) {
+        Value predOff = emitParityPredOff(laneId, v);
+        applyButterfly(srcVals, u, predOff);
+      }
+      for (auto [u, v] : triton::gpu::gf2Rank1Decomp(plan.B_outer)) {
+        Value predOff = emitOuterParityPredOff(warpId, ctaId, v);
+        applyButterfly(srcVals, u, predOff);
+      }
+      SmallVector<Value> midIn(numMidRegs);
+      for (int rm = 0; rm < numMidRegs; ++rm)
+        midIn[rm] = srcVals[plan.A_pre.matVec(rm)];
+
+      // Pack ker(C_shfl) low bits before shuffle
+      SmallVector<Value> packedVals = packMidRegs(midIn);
+      int numPacked = static_cast<int>(packedVals.size());
+
+      // Stage 2: 1-round warp shuffle
+      if (plan.isXorShuffle && plan.W_lane.isZero()) {
+        for (int p = 0; p < numPacked; ++p) {
+          int mask = static_cast<int>(
+              plan.C_shfl.matVec(static_cast<uint64_t>(p) << plan.nPack));
+          if (mask != 0)
+            packedVals[p] =
+                targetInfo.shuffleXor(rewriter, loc, packedVals[p], mask);
+        }
+      } else {
+        Value laneBase = emitLinearMap(plan.D_shfl, laneId);
+        if (!plan.W_lane.isZero()) {
+          Value outerLane = emitOuterLinearMap(plan.W_lane, warpId, ctaId);
+          laneBase = b.xor_(laneBase, outerLane);
+        }
+        for (int p = 0; p < numPacked; ++p) {
+          int mask = static_cast<int>(
+              plan.C_shfl.matVec(static_cast<uint64_t>(p) << plan.nPack));
+          Value srcIdx =
+              (mask == 0) ? laneBase : b.xor_(laneBase, b.i32_val(mask));
+          packedVals[p] =
+              targetInfo.shuffleIdx(rewriter, loc, packedVals[p], srcIdx);
+        }
+      }
+
+      // Stage 3: post-select butterfly stages (directly on packed regs if low
+      // `nPack` bits are untouched, otherwise unpack first).
+      auto postFactors = triton::gpu::gf2Rank1Decomp(plan.B_post);
+      uint64_t lowPackMask = (1ULL << plan.nPack) - 1ULL;
+      bool postFitsPacked =
+          plan.nPack > 0 &&
+          llvm::all_of(postFactors,
+                       [&](const std::pair<uint64_t, uint64_t> &f) {
+                         return (f.first & lowPackMask) == 0ULL;
+                       });
+      if (postFitsPacked) {
+        for (auto [u, v] : postFactors) {
+          Value predOff = emitParityPredOff(laneId, v);
+          applyButterfly(packedVals, u >> plan.nPack, predOff);
+        }
+        midOut = unpackMidRegs(packedVals);
+      } else {
+        midOut = unpackMidRegs(packedVals);
+        for (auto [u, v] : postFactors) {
+          Value predOff = emitParityPredOff(laneId, v);
+          applyButterfly(midOut, u, predOff);
+        }
+      }
+    }
+
+    // Final compile-time SSA gather A_post (0 instructions)
+    SmallVector<Value> outVals(numDstRegs);
+    for (int rt = 0; rt < numDstRegs; ++rt)
+      outVals[rt] = midOut[plan.A_post.matVec(rt)];
+
+    Value result = packUniqueTensorElements(loc, getTypeConverter(), outVals,
+                                            rewriter, dstTy);
+    rewriter.replaceOp(op, result);
+    return success();
   }
 };
 

@@ -1410,11 +1410,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
     tt.return
   }
 
-  // Two register bits select source lanes, exceeding the shuffle heuristic.
+  // Packed DirectPull (Q=0) handles expanded broadcast without shared memory.
   // CHECK-LABEL: @convert_layout_broadcast_warp_expanded
   tt.func @convert_layout_broadcast_warp_expanded(%arg0: tensor<128x4xf16, #broadcast_src>) {
-    // CHECK-NOT: nvvm.shfl.sync
-    // CHECK: nvvm.barrier
+    // CHECK-NOT: nvvm.bar
+    // CHECK-COUNT-8: nvvm.shfl.sync idx
+    // CHECK-NOT: nvvm.bar
     // CHECK: llvm.return
     %0 = ttg.convert_layout %arg0 : tensor<128x4xf16, #broadcast_src> -> tensor<128x4xf16, #broadcast_expanded>
     tt.return
@@ -1430,14 +1431,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
     tt.return
   }
 
-  // The source register is warp & 1, so keep the shared-memory fallback.
+  // Warp-uniform register select lowers via DirectPull without shared memory.
   // CHECK-LABEL: @convert_layout_warp_dependent_register
-  tt.func @convert_layout_warp_dependent_register(%arg0: tensor<128x1xf32, #register_src>) {
+  tt.func private @convert_layout_warp_dependent_register(%arg0: tensor<128x1xf32, #register_src>) -> tensor<128x1xf32, #register_dst> {
+    // CHECK-NOT: nvvm.bar
+    // CHECK: ttg.warp_id
+    // CHECK: llvm.select
     // CHECK-NOT: nvvm.shfl.sync
-    // CHECK: nvvm.barrier
+    // CHECK-NOT: nvvm.bar
     // CHECK: llvm.return
     %0 = ttg.convert_layout %arg0 : tensor<128x1xf32, #register_src> -> tensor<128x1xf32, #register_dst>
-    tt.return
+    tt.return %0 : tensor<128x1xf32, #register_dst>
   }
 }
 
@@ -1504,12 +1508,13 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
 #src = #ttg.generic_linear<{register=[[32], [64]], lane=[[1], [2], [4], [8], [16]], warp=[[192], [256]], block=[]}>
 #dst = #ttg.generic_linear<{register=[[32], [16]], lane=[[1], [2], [4], [8], [64]], warp=[[192], [256]], block=[]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  // This register/warp swizzle falls back to shared memory.
+  // Non-permutation generic_linear XOR swizzle lowers via Generalized Ship.
   // CHECK-LABEL: @convert_layout_generic_warp_swizzle
   tt.func @convert_layout_generic_warp_swizzle(%arg0: tensor<512xf64, #src>) {
-    // CHECK-NOT: nvvm.shfl.sync
-    // CHECK: nvvm.bar.warp.sync
-    // CHECK-NOT: nvvm.shfl.sync
+    // CHECK-NOT: nvvm.bar
+    // CHECK: llvm.select
+    // CHECK: nvvm.shfl.sync bfly
+    // CHECK-NOT: nvvm.bar
     // CHECK: llvm.return
     %0 = ttg.convert_layout %arg0 : tensor<512xf64, #src> -> tensor<512xf64, #dst>
     tt.return
@@ -2050,10 +2055,11 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
 #dst = #ttg.linear<{register = [], lane = [[0], [0], [0], [0], [0]], warp = [], block = [[1]]}>
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: convert_layout_loads_local_replica
-  // CHECK: llvm.store
+  // CHECK-NOT: llvm.store
   // CHECK: nvg.cluster_id
+  // CHECK: llvm.select
   // CHECK-NOT: nvvm.mapa
-  // CHECK: llvm.load
+  // CHECK-NOT: llvm.load
   // CHECK-NOT: nvvm.cluster.arrive
   // CHECK-NOT: nvvm.cluster.wait
   tt.func private @convert_layout_loads_local_replica(%arg0: tensor<2xf32, #src>) -> tensor<2xf32, #dst> {

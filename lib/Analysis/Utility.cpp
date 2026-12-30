@@ -1,4 +1,5 @@
 #include "triton/Analysis/Utility.h"
+#include "triton/Analysis/WarpLayoutPlan.h"
 
 #include <deque>
 
@@ -1230,39 +1231,57 @@ bool cvtReordersRegisters(RankedTensorType srcTy, RankedTensorType dstTy) {
   return outDims.empty() || ArrayRef(outDims) == ArrayRef({kRegister});
 }
 
+namespace triton::gpu {
+
+bool canUseLegacyPermWarpShuffle(const LinearLayout &srcLayout,
+                                 const LinearLayout &dstLayout,
+                                 bool forceWarpShuffle) {
+  if (!isPermutationMatrixLayout(srcLayout) ||
+      !isPermutationMatrixLayout(dstLayout))
+    return false;
+  auto *ctx = srcLayout.getInDimNames().begin()->getContext();
+  auto kRegister = StringAttr::get(ctx, "register");
+  auto kWarp = StringAttr::get(ctx, "warp");
+  auto kBlock = StringAttr::get(ctx, "block");
+  auto conversion =
+      invertAndComposeLocal(srcLayout, dstLayout, {kWarp, kBlock});
+  bool canShuffle = conversion.isIdentityOnOutDim(kWarp) &&
+                    conversion.isIdentityOnOutDim(kBlock) &&
+                    conversion.sublayoutIsZero({kWarp, kBlock}, kRegister);
+  if (!canShuffle)
+    return false;
+  return forceWarpShuffle ||
+         getWarpLayoutConvertDecomposition(srcLayout, dstLayout, 32)
+                 .mixedTranspositions.size() < 2;
+}
+
+} // namespace triton::gpu
+
 static bool cvtNeedsWarpShuffle(const LinearLayout &src,
-                                const LinearLayout &dst,
-                                bool forceWarpShuffle) {
+                                const LinearLayout &dst, bool forceWarpShuffle,
+                                int bitwidth = 32) {
   auto *ctx = src.getInDimNames().begin()->getContext();
   auto kRegister = StringAttr::get(ctx, "register");
   auto srcLayout = src.removeZeroBasesAlongDim(kRegister);
   auto dstLayout = dst.removeZeroBasesAlongDim(kRegister);
-  bool canShuffle = isPermutationMatrixLayout(srcLayout) &&
-                    isPermutationMatrixLayout(dstLayout);
-  if (canShuffle) {
-    auto kWarp = StringAttr::get(ctx, "warp");
-    auto kBlock = StringAttr::get(ctx, "block");
-    auto conversion =
-        invertAndComposeLocal(srcLayout, dstLayout, {kWarp, kBlock});
-    canShuffle = conversion.isIdentityOnOutDim(kWarp) &&
-                 conversion.isIdentityOnOutDim(kBlock) &&
-                 conversion.sublayoutIsZero({kWarp, kBlock}, kRegister);
-  }
-  assert((!forceWarpShuffle || canShuffle) &&
-         "force_warp_shuffle requires a supported shuffle decomposition");
-  return forceWarpShuffle ||
-         (canShuffle &&
-          getWarpLayoutConvertDecomposition(srcLayout, dstLayout, 32)
-                  .mixedTranspositions.size() < 2);
+  if (triton::gpu::canUseLegacyPermWarpShuffle(srcLayout, dstLayout,
+                                               forceWarpShuffle))
+    return true;
+  bool genOk = triton::gpu::getGeneralizedWarpConversionPlan(
+                   srcLayout, dstLayout, bitwidth, forceWarpShuffle)
+                   .has_value();
+  return forceWarpShuffle || genOk;
 }
 
 bool cvtNeedsWarpShuffle(triton::gpu::ConvertLayoutOp op) {
   if (!op.getForceWarpShuffle() &&
       cvtReordersRegisters(op.getSrc().getType(), op.getType()))
     return false;
+  int bitwidth =
+      getIntOrFloatOrPtrBitWidth(op.getSrc().getType().getElementType());
   return cvtNeedsWarpShuffle(toLinearLayout(op.getSrc().getType()),
                              toLinearLayout(op.getType()),
-                             op.getForceWarpShuffle());
+                             op.getForceWarpShuffle(), bitwidth);
 }
 
 bool cvtNeedsSharedMemory(const LinearLayout &src, const LinearLayout &dst) {

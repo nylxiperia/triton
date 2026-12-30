@@ -1,5 +1,6 @@
 #include "Analysis/AMDGPUAllocation.h"
 #include "PatternTritonGPUOpToLLVM.h"
+#include "triton/Analysis/WarpLayoutPlan.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
@@ -37,7 +38,8 @@ public:
     auto conversion = minimalCvtLayout(srcLayout, dstLayout);
     if (llvm::to_vector(conversion.getOutDimNames()) !=
             SmallVector<StringAttr, 2>{kReg, kLane} ||
-        !cvtNeedsWarpShuffle(op))
+        !triton::gpu::canUseLegacyPermWarpShuffle(srcLayout, dstLayout,
+                                                  op.getForceWarpShuffle()))
       return failure();
 
     auto elemTy = getTypeConverter()->convertType(srcTy.getElementType());
